@@ -1,0 +1,99 @@
+# Save this file as .github/workflows/build.yml in the repo (replace the old one).
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the project archive
+        run: |
+          test -f YtClip.zip || { echo "::error::YtClip.zip is missing from the repo root"; exit 1; }
+          if unzip -l YtClip.zip | grep -q '\.github/'; then
+            echo "::error::YtClip.zip must not contain a .github folder. Remove it and upload again."
+            exit 1
+          fi
+          unzip -l YtClip.zip | grep -q '[[:space:]]gradlew$' || { echo "::error::YtClip.zip has no gradlew at its root"; exit 1; }
+
+      - name: Extract project
+        run: unzip -oq YtClip.zip -d YtClip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build release APKs
+        working-directory: YtClip
+        run: |
+          set -o pipefail
+          touch local.properties keystore.properties
+          chmod +x gradlew
+          ./gradlew assembleGithubRelease --stacktrace --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Keep the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Find the APKs
+        id: apk
+        run: |
+          dir=YtClip/app/build/outputs/apk/github/release
+          ls -la "$dir"
+          arm=$(ls "$dir"/*arm64-v8a*.apk 2>/dev/null | head -n1)
+          uni=$(ls "$dir"/*universal*.apk 2>/dev/null | head -n1)
+          [ -n "$arm" ] || { echo "::error::No arm64-v8a APK was produced"; exit 1; }
+          [ -n "$uni" ] || { echo "::error::No universal APK was produced"; exit 1; }
+          echo "arm=$arm" >> "$GITHUB_OUTPUT"
+          echo "uni=$uni" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the arm64 APK
+        run: |
+          set -o pipefail
+          python3 YtClip/tools/verify_apk.py "${{ steps.apk.outputs.arm }}" \
+            --gradle-file YtClip/app/build.gradle --abis arm64-v8a \
+            --skip-permissions --skip-engines --require-tools | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the universal APK
+        run: |
+          set -o pipefail
+          python3 YtClip/tools/verify_apk.py "${{ steps.apk.outputs.uni }}" \
+            --gradle-file YtClip/app/build.gradle --abis arm64-v8a,armeabi-v7a,x86,x86_64 \
+            --skip-permissions --skip-engines --require-tools | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the SHA-256 checksums
+        working-directory: YtClip/app/build/outputs/apk/github/release
+        run: |
+          for f in *arm64-v8a*.apk *universal*.apk; do sha256sum "$f" > "$f.sha256"; cat "$f.sha256"; done
+
+      - name: Keep the APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: YtClip-apks
+          path: |
+            YtClip/app/build/outputs/apk/github/release/*arm64-v8a*.apk*
+            YtClip/app/build/outputs/apk/github/release/*universal*.apk*
+          if-no-files-found: error
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: YtClip build ${{ github.run_number }}
+          files: |
+            YtClip/app/build/outputs/apk/github/release/*arm64-v8a*.apk*
+            YtClip/app/build/outputs/apk/github/release/*universal*.apk*
+          fail_on_unmatched_files: true
+          
